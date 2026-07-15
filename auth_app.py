@@ -5,15 +5,14 @@ import fitz  # PyMuPDF
 import re
 import subprocess
 import tempfile
-from templates import template_dict
 from pathlib import Path
 from supabase import create_client, Client
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 from templates import template_dict
+
 # --- Load Environment Variables ---
-# Force it to look in the exact folder where the script is located
 env_path = Path(__file__).parent / ".env"
 load_dotenv(dotenv_path=env_path)
 
@@ -32,13 +31,17 @@ if 'user' not in st.session_state:
 
 # --- Database Functions ---
 def save_master_profile_to_db(user_id: str, profile_json: dict):
-    """Saves or updates the user's Master JSON in the database securely."""
+    """Saves or updates the user's Master JSON safely avoiding unique constraint errors."""
     try:
-        # We use upsert so it updates the existing row if they upload new resumes
-        data = supabase.table("profiles").upsert({
-            "user_id": user_id, 
-            "master_profile": profile_json
-        }).execute()
+        # Check if user already exists
+        existing = supabase.table("profiles").select("user_id").eq("user_id", user_id).execute()
+        
+        if existing.data:
+            # Update existing profile
+            supabase.table("profiles").update({"master_profile": profile_json}).eq("user_id", user_id).execute()
+        else:
+            # Insert new profile
+            supabase.table("profiles").insert({"user_id": user_id, "master_profile": profile_json}).execute()
         return True
     except Exception as e:
         st.error(f"Database error: {e}")
@@ -55,7 +58,7 @@ def get_master_profile_from_db(user_id: str):
         st.error(f"Error fetching profile: {e}")
         return None
 
-# --- AI Extraction Function ---
+# --- AI Extraction & Generation Functions ---
 def extract_resume_to_json(resume_text: str) -> dict:
     prompt = f"""
     You are an expert data extractor. Parse the following resume text and extract all 
@@ -64,7 +67,7 @@ def extract_resume_to_json(resume_text: str) -> dict:
     
     The JSON output MUST perfectly match this exact structure:
     {{
-        "personal_info": {{"name": "", "email": "", "phone": "", "location": "", "links": []}},
+        "personal_info": {{"name": "", "email": "", "phone": "", "location": "", "links": [{{"name": "", "url": ""}}]}},
         "education": [{{"degree": "", "institution": "", "graduation_year": "", "cgpa_or_grade": ""}}],
         "skills": {{"languages": [], "frameworks_and_tools": [], "soft_skills": []}},
         "work_experience": [{{"role": "", "company": "", "duration": "", "bullet_points": []}}],
@@ -89,7 +92,6 @@ def extract_resume_to_json(resume_text: str) -> dict:
 
 def clean_template_boundaries(latex_template: str, master_profile: dict, include_exp_button: bool) -> str:
     clean_temp = latex_template
-    
     if not include_exp_button or not master_profile.get("work_experience"):
         clean_temp = re.sub(r'\[EXP_START\].*?\[EXP_END\]', '', clean_temp, flags=re.DOTALL)
     else:
@@ -99,7 +101,6 @@ def clean_template_boundaries(latex_template: str, master_profile: dict, include
         "achievements": (r'\[ACH_START\]', r'\[ACH_END\]'),
         "certifications": (r'\[CERT_START\]', r'\[CERT_END\]')
     }
-    
     for json_key, (start_tag, end_tag) in sections_map.items():
         if not master_profile.get(json_key): 
             pattern = start_tag + r'.*?' + end_tag
@@ -108,48 +109,33 @@ def clean_template_boundaries(latex_template: str, master_profile: dict, include
             clean_temp = re.sub(start_tag + '|' + end_tag, '', clean_temp)
             
     return clean_temp
-def compile_latex_to_pdf(latex_code: str):
-    """Compiles LaTeX source code into a PDF using pdflatex via subprocess."""
-    with tempfile.TemporaryDirectory() as tempdir:
-        tex_path = os.path.join(tempdir, 'resume.tex')
+
+def generate_templated_resume(master_profile: dict, cleaned_template: str, job_description: str = "") -> str:
+    tailoring_instructions = ""
+    if job_description.strip():
+        tailoring_instructions = f"""
+        CRITICAL TAILORING INSTRUCTIONS:
+        A target Job Description has been provided below. You must subtly optimize the JSON data before injecting it:
+        - Reorder the 'Skills' lists so that technologies mentioned in the Job Description appear first.
+        - Emphasize keywords in the project descriptions that align with the Job Description requirements.
+        - Maintain absolute factual accuracy. Do NOT invent skills or experiences the user does not have.
         
-        with open(tex_path, 'w', encoding='utf-8') as f:
-            f.write(latex_code)
-        
-        try:
-            # Runs pdflatex on the temp file
-            subprocess.run(
-                ['pdflatex', '-interaction=nonstopmode', 'resume.tex'],
-                cwd=tempdir,
-                check=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE
-            )
-            
-            pdf_path = os.path.join(tempdir, 'resume.pdf')
-            if os.path.exists(pdf_path):
-                with open(pdf_path, 'rb') as f:
-                    return f.read()
-            return None
-            
-        except subprocess.CalledProcessError as e:
-            st.error("LaTeX Compilation Error. Please ensure MiKTeX or TeX Live is installed on your system.")
-            return None
-        except FileNotFoundError:
-            st.error("Could not find 'pdflatex'. You must install a LaTeX compiler (like MiKTeX) on your Windows machine to generate PDFs.")
-            return None
-def generate_templated_resume(master_profile: dict, cleaned_template: str) -> str:
-    """Uses Gemini to fill the LaTeX template with the JSON data."""
+        JOB DESCRIPTION:
+        {job_description}
+        """
+
     prompt = f"""
     You are an expert LaTeX formatter. I am providing a Master Profile in JSON format and a LaTeX template.
     Your job is to inject the data from the JSON into the correct placeholders in the template.
     
     RULES:
-    1. Replace placeholders like <USER_NAME>, <EDUCATION_BLOCK>, <WORK_EXPERIENCE_BLOCK>, etc., with the exact data from the JSON.
-    2. For <LINKS_BLOCK>, format multiple links side-by-side using the template's standard delimiter.
-    3. Format lists (like skills, projects, achievements) strictly according to the custom LaTeX item/subheading commands defined in the template's preamble.
-    4. Do NOT hallucinate any information. If a JSON field is missing but required by a placeholder, omit it cleanly.
+    1. Replace placeholders like <USER_NAME>, <EDUCATION_BLOCK>, etc., with the exact data from the JSON.
+    2. For <LINKS_BLOCK>, iterate through the links array. Format each link exactly like this: \href{{{{url}}}}{{{{name}}}}. Separate multiple links with a vertical bar.
+    3. Format lists strictly according to the custom LaTeX item commands defined in the template.
+    4. Do NOT hallucinate any information. Omit missing fields cleanly.
     5. Output ONLY the raw, compilable LaTeX code. Do not wrap it in markdown blockquotes.
+    
+    {tailoring_instructions}
     
     MASTER PROFILE:
     {json.dumps(master_profile, indent=2)}
@@ -157,22 +143,80 @@ def generate_templated_resume(master_profile: dict, cleaned_template: str) -> st
     CLEANED LATEX TEMPLATE:
     {cleaned_template}
     """
+    response = client.models.generate_content(model='gemini-3.1-flash-lite', contents=prompt)
+    return response.text.replace("```latex", "").replace("```", "").strip()
+
+def generate_cover_letter(master_profile: dict, job_description: str) -> str:
+    cover_letter_template = r"""
+\documentclass[11pt, letterpaper]{letter}
+\usepackage[margin=1in]{geometry}
+\usepackage{hyperref}
+
+\signature{<USER_NAME>}
+\address{<USER_LOCATION> \\ \href{mailto:<USER_EMAIL>}{<USER_EMAIL>} \\ <USER_PHONE>}
+
+\begin{document}
+\begin{letter}{Hiring Team \\ <COMPANY_NAME> \\ <COMPANY_LOCATION>}
+
+\opening{Dear Hiring Manager,}
+
+<BODY_PARAGRAPHS>
+
+\closing{Sincerely,}
+
+\end{letter}
+\end{document}
+"""
+
+    prompt = f"""
+    You are an expert career strategist. Write a highly persuasive, 3-paragraph cover letter based on the provided Master Profile and Job Description.
     
-    response = client.models.generate_content(
-        model='gemini-3.1-flash-lite', 
-        contents=prompt
-    )
+    RULES:
+    1. Align my strongest projects and skills with the job description. Do not hallucinate experiences I do not have.
+    2. Fill in the LaTeX template provided. Replace <USER_NAME>, <USER_LOCATION>, <USER_EMAIL>, and <USER_PHONE> using the Master Profile.
+    3. Infer <COMPANY_NAME> and <COMPANY_LOCATION> from the Job Description. If they cannot be found, use "Hiring Company" and "City".
+    4. <BODY_PARAGRAPHS> should be pure LaTeX text. Use standard paragraph breaks (blank lines) between the three paragraphs.
+    5. Output ONLY the raw, compilable LaTeX code. Do not wrap in markdown blocks.
     
-    # Strip any accidental markdown formatting
-    clean_latex = response.text.replace("```latex", "").replace("```", "").strip()
-    return clean_latex
+    LATEX TEMPLATE:
+    {cover_letter_template}
+    
+    MASTER PROFILE:
+    {json.dumps(master_profile, indent=2)}
+    
+    JOB DESCRIPTION:
+    {job_description}
+    """
+    response = client.models.generate_content(model='gemini-3.1-flash-lite', contents=prompt)
+    return response.text.replace("```latex", "").replace("```", "").strip()
+
+def compile_latex_to_pdf(latex_code: str):
+    with tempfile.TemporaryDirectory() as tempdir:
+        tex_path = os.path.join(tempdir, 'resume.tex')
+        with open(tex_path, 'w', encoding='utf-8') as f:
+            f.write(latex_code)
+        
+        try:
+            subprocess.run(
+                ['pdflatex', '-interaction=nonstopmode', 'resume.tex'],
+                cwd=tempdir, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+            )
+            pdf_path = os.path.join(tempdir, 'resume.pdf')
+            if os.path.exists(pdf_path):
+                with open(pdf_path, 'rb') as f:
+                    return f.read()
+            return None
+        except FileNotFoundError:
+            st.info("☁️ Local PDF compiler not found. Download the .tex source below. (PDF generation will activate automatically once deployed to Streamlit Cloud).")
+            return None
+        except subprocess.CalledProcessError:
+            st.error("LaTeX Compilation Error. The generated code had a syntax issue.")
+            return None
 
 # --- UI: Authentication Screen ---
 def login_screen():
     st.title("🔐 Secure Resume Optimizer")
-    
     tab1, tab2 = st.tabs(["Login", "Sign Up"])
-    
     with tab1:
         st.subheader("Welcome Back")
         login_email = st.text_input("Email", key="login_email")
@@ -182,7 +226,7 @@ def login_screen():
                 response = supabase.auth.sign_in_with_password({"email": login_email, "password": login_password})
                 st.session_state.user = response.user
                 st.session_state.session = response.session
-                st.rerun() # Refresh the app to show the main dashboard
+                st.rerun()
             except Exception as e:
                 st.error(f"Login failed: {e}")
                 
@@ -198,9 +242,7 @@ def login_screen():
                 st.error(f"Signup failed: {e}")
 
 # --- UI: Main Dashboard ---
-# --- UI: Main Dashboard ---
 def main_dashboard():
-    # --- RESTORE DATABASE SECURITY TOKEN ---
     if 'session' in st.session_state and st.session_state.session:
         supabase.auth.set_session(
             st.session_state.session.access_token, 
@@ -213,12 +255,11 @@ def main_dashboard():
     if st.button("Log Out"):
         supabase.auth.sign_out()
         st.session_state.user = None
-        st.session_state.session = None # Clear the token
+        st.session_state.session = None
         st.rerun()
         
     st.markdown("---")
     
-    # 1. Fetch their existing profile if they have one
     user_id = st.session_state.user.id
     saved_profile = get_master_profile_from_db(user_id)
     
@@ -236,86 +277,81 @@ def main_dashboard():
         if st.button("Extract & Save to Vault"):
             with st.spinner("Reading PDF and extracting data via Gemini..."):
                 try:
-                    # 1. Read PDF Text
                     pdf_document = fitz.open(stream=uploaded_file.read(), filetype="pdf")
                     resume_text = ""
                     for page in pdf_document:
                         resume_text += page.get_text()
+                        for link in page.get_links():
+                            if 'uri' in link:
+                                resume_text += f"\nEmbedded URL Found: {link['uri']}"
                     
-                    # 2. Extract JSON via Gemini
                     extracted_json = extract_resume_to_json(resume_text)
-                    
-                    # 3. Save to Supabase
                     success = save_master_profile_to_db(user_id, extracted_json)
                     
                     if success:
                         st.success("Data successfully extracted and securely saved!")
                         st.balloons()
-                        st.rerun() # Refresh to show the newly saved profile
+                        st.rerun()
                 except Exception as e:
                     st.error(f"An error occurred during extraction: {e}")
                     
     st.markdown("---")
+    st.markdown("### 🎯 Tailor to a Job (Optional)")
+    job_description = st.text_area("Paste the target Job Description here", height=150, help="Required for Cover Letters. Also used by the AI to reorder your Resume skills and highlight relevant keywords.")
+    
     st.markdown("### ⚙️ Document Settings")
-
-    # The manual override toggle
     include_exp = st.toggle("Include Work Experience Section", value=False, help="Turn off to allocate more page space to Projects and Education.")
+    template_choice = st.selectbox("Choose your Resume Style", list(template_dict.keys()))
 
-    template_choice = st.selectbox(
-        "Choose your Resume Style", 
-        list(template_dict.keys())
-    )
-
-    if st.button("Generate Resume PDF"):
-        if not saved_profile:
-            st.error("Please upload a resume to build your Master Profile first.")
-        else:
-            with st.spinner("Compiling LaTeX via AI..."):
-                try:
-                    raw_template = template_dict[template_choice]
-                    
-                    # 1. Clean the boundaries
-                    cleaned_template = clean_template_boundaries(raw_template, saved_profile, include_exp)
-                    
-                    # 2. Fill the template via Gemini
-                    final_latex = generate_templated_resume(saved_profile, cleaned_template)
-                    
-                    st.success("LaTeX code successfully mapped!")
-                    
-                    # 3. Convert directly to PDF
-                    with st.spinner("Compiling PDF..."):
+    col1, col2 = st.columns(2)
+    
+    with col1:
+        if st.button("Generate Resume PDF", use_container_width=True):
+            if not saved_profile:
+                st.error("Please upload a resume to build your Master Profile first.")
+            else:
+                with st.spinner("Compiling Resume via AI..."):
+                    try:
+                        raw_template = template_dict[template_choice]
+                        cleaned_template = clean_template_boundaries(raw_template, saved_profile, include_exp)
+                        final_latex = generate_templated_resume(saved_profile, cleaned_template, job_description)
+                        st.success("Resume mapped successfully!")
+                        
                         pdf_file = compile_latex_to_pdf(final_latex)
+                        if pdf_file:
+                            st.download_button("Download PDF Resume", data=pdf_file, file_name="Optimized_Resume.pdf", mime="application/pdf", use_container_width=True)
+                        else:
+                            st.download_button("Download .tex Source", data=final_latex, file_name="Optimized_Resume.tex", mime="text/plain", use_container_width=True)
+                            
+                        with st.expander("View Raw Resume Code"):
+                            st.code(final_latex, language="latex")
+                    except Exception as e:
+                        st.error(f"Generation failed: {e}")
+
+    with col2:
+        if st.button("Generate Cover Letter", use_container_width=True):
+            if not saved_profile:
+                st.error("Please upload a resume first.")
+            elif not job_description.strip():
+                st.warning("⚠️ You must paste a Job Description above to generate a Cover Letter!")
+            else:
+                with st.spinner("Drafting Cover Letter..."):
+                    try:
+                        final_letter_latex = generate_cover_letter(saved_profile, job_description)
+                        st.success("Cover Letter drafted!")
                         
-                    if pdf_file:
-                        col1, col2 = st.columns(2)
-                        with col1:
-                            st.download_button(
-                                label="Download PDF Resume",
-                                data=pdf_file,
-                                file_name="Optimized_Resume.pdf",
-                                mime="application/pdf"
-                            )
-                        with col2:
-                            st.download_button(
-                                label="Download .tex Source Code",
-                                data=final_latex,
-                                file_name="Optimized_Resume.tex",
-                                mime="text/plain"
-                            )
-                    else:
-                        st.warning("PDF Compilation skipped. You can download the source file instead.")
-                        st.download_button(
-                            label="Download .tex Source Code",
-                            data=final_latex,
-                            file_name="Optimized_Resume.tex",
-                            mime="text/plain"
-                        )
-                        
-                    with st.expander("View Raw LaTeX Code"):
-                        st.code(final_latex, language="latex")
-                        
-                except Exception as e:
-                    st.error(f"Generation failed: {e}")
+                        pdf_letter = compile_latex_to_pdf(final_letter_latex)
+                        if pdf_letter:
+                            st.download_button("Download Letter PDF", data=pdf_letter, file_name="Cover_Letter.pdf", mime="application/pdf", use_container_width=True)
+                        else:
+                            st.download_button("Download Letter .tex", data=final_letter_latex, file_name="Cover_Letter.tex", mime="text/plain", use_container_width=True)
+                            
+                        with st.expander("View Raw Letter Code"):
+                            st.code(final_letter_latex, language="latex")
+                    except Exception as e:
+                        st.error(f"Generation failed: {e}")
+
+# --- App Routing ---
 if st.session_state.user is None:
     login_screen()
 else:
