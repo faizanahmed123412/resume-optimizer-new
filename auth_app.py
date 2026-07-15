@@ -59,13 +59,29 @@ def get_master_profile_from_db(user_id: str):
         return None
 
 # --- AI Extraction & Generation Functions ---
-def extract_resume_to_json(resume_text: str) -> dict:
-    prompt = f"""
-    You are an expert data extractor. Parse the following resume text and extract all 
-    relevant information into a strict JSON object. Do not hallucinate. Preserve exact 
-    technical parameters and metrics.
+def update_master_profile(resume_text: str, existing_profile: dict = None) -> dict:
+    """Extracts data from a new resume and intelligently merges it with the existing profile."""
     
-    The JSON output MUST perfectly match this exact structure:
+    if existing_profile:
+        system_instruction = f"""
+        You are an expert data aggregator. I am providing an EXISTING Master Profile (in JSON) and NEW Resume Text.
+        Update the Master Profile by merging in any NEW skills, projects, education, or work experience found in the Resume Text.
+        
+        CRITICAL RULES:
+        1. Do NOT delete existing data. Only add to it.
+        2. Prevent duplicate entries. If a project or job is already in the JSON, do not add it again (but you may combine descriptions if the new text has better details).
+        3. Merge new skills into the existing arrays without repeating them.
+        
+        EXISTING MASTER PROFILE:
+        {json.dumps(existing_profile, indent=2)}
+        """
+    else:
+        system_instruction = "You are an expert data extractor. Parse the following resume text and extract all relevant information."
+
+    prompt = f"""
+    {system_instruction}
+    
+    The output MUST be a strict JSON object matching this exact structure perfectly:
     {{
         "personal_info": {{"name": "", "email": "", "phone": "", "location": "", "links": [{{"name": "", "url": ""}}]}},
         "education": [{{"degree": "", "institution": "", "graduation_year": "", "cgpa_or_grade": ""}}],
@@ -76,7 +92,7 @@ def extract_resume_to_json(resume_text: str) -> dict:
         "certifications": []
     }}
     
-    Resume Text:
+    NEW RESUME TEXT TO PROCESS:
     {resume_text}
     """
     
@@ -89,7 +105,6 @@ def extract_resume_to_json(resume_text: str) -> dict:
         )
     )
     return json.loads(response.text)
-
 def clean_template_boundaries(latex_template: str, master_profile: dict, include_exp_button: bool) -> str:
     clean_temp = latex_template
     if not include_exp_button or not master_profile.get("work_experience"):
@@ -285,8 +300,11 @@ def main_dashboard():
                             if 'uri' in link:
                                 resume_text += f"\nEmbedded URL Found: {link['uri']}"
                     
-                    extracted_json = extract_resume_to_json(resume_text)
-                    success = save_master_profile_to_db(user_id, extracted_json)
+                    # 2. Merge new PDF text with the existing saved_profile via Gemini
+                    updated_json = update_master_profile(resume_text, saved_profile)
+                    
+                    # 3. Save the newly merged profile back to Supabase
+                    success = save_master_profile_to_db(user_id, updated_json)
                     
                     if success:
                         st.success("Data successfully extracted and securely saved!")
