@@ -57,7 +57,14 @@ def get_master_profile_from_db(user_id: str):
     except Exception as e:
         st.error(f"Error fetching profile: {e}")
         return None
-
+def delete_master_profile_from_db(user_id: str):
+    """Deletes the user's master profile from the database to start fresh."""
+    try:
+        supabase.table("profiles").delete().eq("user_id", user_id).execute()
+        return True
+    except Exception as e:
+        st.error(f"Error deleting profile: {e}")
+        return False
 # --- AI Extraction & Generation Functions ---
 def update_master_profile(resume_text: str, existing_profile: dict = None) -> dict:
     """Extracts data from a new resume and intelligently merges it with the existing profile."""
@@ -282,6 +289,11 @@ def main_dashboard():
         st.success("✅ Master Profile loaded from secure vault.")
         with st.expander("View Saved Profile Data"):
             st.json(saved_profile)
+        # Delete button    
+        if st.button("🗑️ Delete Master Profile", type="primary"):
+            if delete_master_profile_from_db(user_id):
+                st.success("Profile deleted! You can now start fresh.")
+                st.rerun() # Instantly refreshes the page to show the empty state    
     else:
         st.info("No Master Profile found. Please upload your resumes to build your profile.")
 
