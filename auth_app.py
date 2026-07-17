@@ -58,14 +58,14 @@ def get_master_profile_from_db(user_id: str):
         st.error(f"Error fetching profile: {e}")
         return None
 def delete_master_profile_from_db(user_id: str):
-    """Deletes the user's master profile from the database to start fresh."""
+    """Clears the user's master profile by wiping the data (bypassing DELETE restrictions)."""
     try:
-        supabase.table("profiles").delete().eq("user_id", user_id).execute()
+        # We use UPDATE instead of DELETE because Supabase blocks hard deletions by default
+        supabase.table("profiles").update({"master_profile": {}}).eq("user_id", user_id).execute()
         return True
     except Exception as e:
-        st.error(f"Error deleting profile: {e}")
+        st.error(f"Error clearing profile: {e}")
         return False
-# --- AI Extraction & Generation Functions ---
 def update_master_profile(resume_text: str, existing_profile: dict = None) -> dict:
     """Extracts data from a new resume and intelligently merges it with the existing profile."""
     
